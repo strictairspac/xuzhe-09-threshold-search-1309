@@ -6,16 +6,19 @@
 
 ## 模块
 
-1. 配音片段评分清单
-2. 分项倒序索引
-3. 阈值选段
-4. 全扫对照回执
+1. 分组评分单版本
+2. 按录制批号封批
+3. 分项倒序索引
+4. 阈值选段
+5. 全扫对照回执
 
 ## 核心机制
 
+三个组各自提交带递增版本号的评分单，旧版本只能追加为历史，不能覆盖同号的更正。封批在同一次读取中取三份单的当前版本，校验组齐全且片段编号一致后写入一个排班批次；任何一项不满足就整笔退回，排班指针保持原批次。
+
 MySQL 三个复合降序索引按语速、收音和词表分别逐位读取。Python 只对首次见到的片段按主键补全并计算非负整数加权分。第 K 名严格高于当前分数上界时可停止，同分按编号升序。另用一次独立 SQL 全量排序核对实际候选。
 
-三个指标都覆盖同一套片段，每项是 0 到 100 整数。索引放在同一 MySQL 实例的会话私有临时表，请求逐项读取的数量是查询调用计数。全扫用于交付对照。
+三个指标都覆盖同一套片段，每项是 0 到 100 整数。索引放在同一 MySQL 实例的会话私有临时表，请求逐项读取的数量是查询调用计数。全扫用于交付对照。封批按录制批号幂等：相同快照与参数的重试返回原批次；排班指针只前进，晚完成但快照更旧的封批不会把排班切回旧批次。
 
 ## 启动
 
@@ -52,10 +55,43 @@ API 网关 `http://127.0.0.1:18478`。直接后端端口为 `19478`，数据库�
 1. 访问 `http://127.0.0.1:18478/health`，确认数据库与 worker 就绪。
 2. POST `/api/auth/login` 取得操作员 JWT。随后的鉴权请求使用 `Authorization: Bearer <access_token>`。
 3. GET `/api/batches` 获取交班样本 ID，再 GET `/api/batches/{id}` 读取输入和校验和。
-4. POST `/api/batches` 保存这次交班快照，请求示例如下。
-5. POST `/api/runs` 携带 `{"input_id":"<新批次 ID>"}` 创建后台执行。
-6. GET `/api/runs/{id}` 直到状态为 `succeeded`，检查证据。
-7. GET `/api/runs/{id}/export` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
+4. 三个组分别 PUT `/api/sheets/{录制批号}/{timing|cleanliness|terminology}` 交评分单，见下文「评分单与封批」。
+5. POST `/api/seals` 带上 `{"recording_batch":"DUB-SC27"}` 按录制批号封批。若只需一次性快照，仍可用 POST `/api/batches` 传入 `label` 与 `data`（请求示例如下）。
+6. POST `/api/runs` 携带 `{"input_id":"<封批 ID 或快照 ID>"}` 创建后台执行。
+7. GET `/api/runs/{id}` 直到状态为 `succeeded`，检查证据。
+8. GET `/api/runs/{id}/export` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
+
+## 评分单与封批
+
+三个组各自维护一张评分单，每张单按语速、收音、词表分别递增编号。新版本只能追加，
+带旧编号的迟到提交不会覆盖已有更正。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| PUT | `/api/sheets/{录制批号}/{分项}` | 交一张单。`revision` 省略时自动取下一号；显式传入必须是新号，重复提交同一份内容会幂等返回 |
+| GET | `/api/sheets/{录制批号}` | 读取三张单的当前版本号与是否齐全 |
+| GET | `/api/sheets/{录制批号}/{分项}/{版本}` | 读取某张单的某个历史版本 |
+| POST | `/api/seals` | 按录制批号封批。可用 `weights`、`top_k` 覆盖默认值，`request_key` 供客户端去重 |
+| GET | `/api/seals/{录制批号}` | 该录制批号的历次封批 |
+| GET | `/api/schedule/{录制批号}` | 排班当前使用的封批批次，返回的 `input_id` 可直接提交 `/api/runs` |
+
+封批规则：
+
+- 三组必须都已有评分单，且三张单的片段编号完全一致；缺组或编号对不上整笔退回（409），排班继续使用旧批次。
+- 三份单的当前版本在同一次读取中取定，封批与更正并发时不会拼出不同时点的组合；各组交单不受封批阻塞。
+- 封批成功后重试（相同快照、权重与 `top_k`，或相同的 `request_key`）返回原批次，不新增批次。
+- 封批成功后排班接口一次性切换到新批次；排班指针只前进，晚完成但快照更旧的封批不会把排班切回旧批次。
+
+```json
+{
+  "recording_batch": "DUB-SC27",
+  "dimension": "timing",
+  "clips": [
+    {"code": "DUB-18A", "score": 96},
+    {"code": "DUB-18B", "score": 95}
+  ]
+}
+```
 
 ```json
 {
@@ -148,10 +184,10 @@ API 网关 `http://127.0.0.1:18478`。直接后端端口为 `19478`，数据库�
 
 ## 目录与配置
 
-- `backend/src/domain/` 包含业务规格、输入、样本和机制实现。
-- `backend/src/routes/`、`services/`、`repositories/` 对应接口、执行和存取。
-- `backend/src/models.py` 定义用户、批次、任务、运行证据与审计表。
-- `backend/src/constants.py` 和 OpenAPI 定义角色与运行状态。任务状态依次为 queued、running、succeeded 或 failed。
+- `backend/src/domain/` 包含业务规格、输入、样本、评分单合并和机制实现。
+- `backend/src/routes/`、`services/`、`repositories/` 对应接口、执行和存取；`sheets.py`、`seals.py` 分别处理评分单版本与封批排班。
+- `backend/src/models.py` 定义用户、批次、评分单版本、封批批次与排班指针、任务、运行证据与审计表。
+- `backend/src/constants.py` 和 OpenAPI 定义角色、运行状态和审计动作。任务状态依次为 queued、running、succeeded 或 failed。
 - `.env.example` 包含回环端口、数据库驱动、Redis 地址、JWT 与 seed 配置。
 - 开发时可以用 `docker compose up -d --build backend worker` 单独迭代 Python 服务。BI 或其他下游可读取导出的 JSON。
 - 停止并清除本次演示数据使用 `docker compose down -v --remove-orphans`。

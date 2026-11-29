@@ -1,9 +1,12 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from src.domain.sheets import SheetError
 from src.repositories.batches import create_batch, list_batches, read_batch
-from src.schemas.jobs import BatchCreate
+from src.repositories.seals import seal
+from src.routes.seals import failure
+from src.schemas.jobs import BatchOrSeal
 from src.security.access import Actor, actor, can_write
 
 
@@ -24,5 +27,17 @@ def batch(batch_id: UUID):
 
 
 @router.post("", status_code=201)
-def create(body: BatchCreate, current: Actor = Depends(can_write)):
-    return create_batch(body.label, body.data.model_dump(mode="json"), current.email)
+def create(body: BatchOrSeal, response: Response, current: Actor = Depends(can_write)):
+    if body.data is not None:
+        response.status_code = 201
+        return create_batch(body.label, body.data.model_dump(mode="json"), current.email)
+    try:
+        value, created, scheduled = seal(
+            body.recording_batch, body.label,
+            body.weights.model_dump() if body.weights else {"timing": 1, "cleanliness": 1, "terminology": 1},
+            body.top_k, body.request_key, current.email,
+        )
+    except SheetError as error:
+        raise failure(error) from error
+    response.status_code = 201 if created else 200
+    return {**value, "created": created, "scheduled": scheduled}

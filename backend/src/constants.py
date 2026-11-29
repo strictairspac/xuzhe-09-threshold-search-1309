@@ -18,6 +18,9 @@ class Action(StrEnum):
     NEW_INPUT = "input.created"
     QUEUE = "run.queued"
     COMPLETE = "run.finished"
+    SHEET = "sheet.submitted"
+    SEAL = "seal.created"
+    SWITCH = "schedule.switched"
 
 
 WRITERS = frozenset({Role.ADMIN, Role.OPERATOR})

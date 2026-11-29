@@ -15,6 +15,9 @@ DATABASE = URL.create(
     os.environ["DB_DRIVER"],
     username=os.environ["DB_USER"],
     password=os.environ["DB_PASSWORD"],
-    host="db",
+    # DB_PORT in .env is the host-side mapping; the service talks to db:3306.
+    # DB_HOST/DB_INTERNAL_PORT exist only for running the app outside compose.
+    host=os.getenv("DB_HOST", "db"),
+    port=int(os.getenv("DB_INTERNAL_PORT", "3306")),
     database=os.environ["DB_NAME"],
 )
